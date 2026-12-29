@@ -1,99 +1,116 @@
-#Importing libraries and modules
 import csv
-import os
+import logging
+
 from celery import shared_task
-from models import Application,Student,Company,Drive,User
+from flask import current_app
 from flask_mail import Message
-from datetime import date, timedelta
+
+from clock import today
 from extensions import mail
+from models import Application, Drive, Export, Student, User, db
 
-#Export Application History CSV for Students
+log = logging.getLogger(__name__)
+
+
+def plain_cell(value):
+    """Stop spreadsheet programs from running text such as "=1+1" as a formula."""
+    text = str(value)
+    return f"'{text}" if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
+
+
+def write_export(export_id, header, make_rows):
+    export = db.session.get(Export, export_id)
+    path = current_app.config["EXPORT_DIR"] / f"{export.id}.csv"
+    try:
+        with open(path, "w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.writer(file)
+            writer.writerow(header)
+            writer.writerows([plain_cell(value) for value in row] for row in make_rows())
+        export.status = "completed"
+    except Exception:
+        log.exception("Export %s failed", export_id)
+        path.unlink(missing_ok=True)
+        export.status = "failed"
+    db.session.commit()
+
+
 @shared_task
-def export_student_csv(student_id, file_path):
-    student = Student.query.get(student_id)
-    if not student:
-        raise ValueError(f"Student ID {student_id} not found! Check database connection.")
-    applications = Application.query.filter_by(student_id=student_id).all()
-    with open(file_path, mode='w', newline='') as file:
-        writer=csv.writer(file)
-        writer.writerow(['Student ID', 'Company Name', 'Drive Title', 'Application Status'])
-        for app in applications:
-            writer.writerow([
-                student.id,
-                app.drive.company.name,
-                app.drive.title,
-                app.status
-            ])
-    return f"Student CSV successfully generated at {file_path}"
+def export_student_csv(export_id, student_id):
+    def rows():
+        for a in Application.query.filter_by(student_id=student_id):
+            yield a.student_id, a.drive.company.name, a.drive.title, a.status
 
-#Export Application History CSV for Companies
+    write_export(export_id, ["Student ID", "Company Name", "Drive Title", "Application Status"], rows)
+
+
 @shared_task
-def export_company_csv(company_id, file_path):
-    company = Company.query.get(company_id)
-    if not company:
-        raise ValueError(f"Company ID {company_id} not found!")
-    drives = Drive.query.filter_by(company_id=company_id).all()
-    drive_ids=[d.id for d in drives]
-    applications=Application.query.filter(Application.job_id.in_(drive_ids)).all()
-    with open(file_path, mode='w', newline='') as file:
-        writer=csv.writer(file)
-        writer.writerow(['Drive Title', 'Student Name', 'Student Email', 'Status', 'Date Applied'])
-        for app in applications:
-            writer.writerow([
-                app.drive.title,
-                app.student.user.name,
-                app.student.user.email,
-                app.status,
-                app.date_applied
-            ])
-    return f"Company CSV successfully generated at {file_path}"
+def export_company_csv(export_id, company_id):
+    def rows():
+        for a in Application.query.join(Drive).filter(Drive.company_id == company_id):
+            yield a.drive.title, a.student.user.name, a.student.user.email, a.status, a.date_applied
 
-#Daily Reminder for Drive Deadlines and Interviews
+    write_export(export_id, ["Drive Title", "Student Name", "Student Email", "Status", "Date Applied"], rows)
+
+
+def send(message):
+    try:
+        mail.send(message)
+    except Exception:
+        # One bad address should not stop the remaining reminders.
+        log.exception("Could not send %r", message.subject)
+
+
 @shared_task
 def send_daily_reminders():
-    today=date.today()
-    active_drives=Drive.query.filter(Drive.deadline >= today, Drive.status == 'approved').all()
-    all_students=Student.query.all()
-    for drive in active_drives:
-        applied_student_ids=[a.student_id for a in drive.all_applications]
-        for student in all_students:
-            if student.id not in applied_student_ids and student.cgpa >= drive.cgpa_requirement:
-                msg=Message(f"Reminder: {drive.title} Deadline", recipients=[student.user.email])
-                msg.body=f"Hi {student.user.name},\n\nThe drive for {drive.title} at {drive.company.name} is open! The deadline is {drive.deadline}. Apply now before it closes!"
-                try:
-                    mail.send(msg)
-                except Exception as e:
-                    print(f"Error sending to {student.user.email}: {e}")
-    upcoming_interviews=Application.query.filter(
-        Application.status == 'interview',
-        Application.interview_schedule >= today
-    ).all()
-    for app in upcoming_interviews:
-        student_user=app.student.user
-        msg=Message("Your Upcoming Interview Reminder", recipients=[student_user.email])
-        msg.body=f"Hi {student_user.name},\n\nThis is a daily reminder for your interview for the position of {app.drive.title} at {app.drive.company.name}.\nScheduled Date: {app.interview_schedule}\n\nGood luck!"
-        try:
-            mail.send(msg)
-        except Exception as e:
-            print(f"Error sending interview reminder to {student_user.email}: {e}")
+    students = Student.query.join(User).filter(User.active).all()
+    for drive in Drive.query.filter(Drive.deadline >= today(), Drive.status == "approved"):
+        applied = {a.student_id for a in drive.all_applications}
+        for student in students:
+            eligible = (
+                student.cgpa >= drive.cgpa_requirement
+                and (student.experience or 0) >= drive.experience_required
+            )
+            if student.id in applied or not eligible:
+                continue
+            send(
+                Message(
+                    f"Reminder: {drive.title} deadline",
+                    recipients=[student.user.email],
+                    body=f"Hi {student.user.name},\n\n{drive.company.name} is accepting applications for "
+                    f"{drive.title} until {drive.deadline}.\n",
+                )
+            )
 
-#Monthly Report for Admin
+    interviews = Application.query.filter(
+        Application.status == "interview", Application.interview_schedule >= today()
+    )
+    for a in interviews:
+        send(
+            Message(
+                "Interview reminder",
+                recipients=[a.student.user.email],
+                body=f"Hi {a.student.user.name},\n\nYour interview for {a.drive.title} at "
+                f"{a.drive.company.name} is on {a.interview_schedule}.\n",
+            )
+        )
+
+
 @shared_task
 def send_monthly_report():
-    total_drives=Drive.query.count()
-    total_apps=Application.query.count()
-    total_placed=Application.query.filter_by(status='placed').count()
-    admin = User.query.filter_by(role='admin').first()
-    if admin:
-        msg=Message("Monthly Placement Performance Report", recipients=[admin.email])
-        msg.html=f"""
-        <h1>University Placement Report</h1>
-        <p><strong>Month:</strong> {date.today().strftime('%B %Y')}</p>
-        <ul>
-            <li>Total Drives Conducted: {total_drives}</li>
-            <li>Total Applications Processed: {total_apps}</li>
-            <li>Students Successfully Placed: {total_placed}</li>
-        </ul>
-        """
-        mail.send(msg)
-
+    admin = User.query.filter_by(role="admin").first()
+    if admin is None:
+        return
+    mail.send(
+        Message(
+            "Monthly placement report",
+            recipients=[admin.email],
+            html=f"""
+            <h1>Placement report: {today():%B %Y}</h1>
+            <ul>
+                <li>Drives: {Drive.query.count()}</li>
+                <li>Applications: {Application.query.count()}</li>
+                <li>Students placed: {Application.query.filter_by(status="placed").count()}</li>
+            </ul>
+            """,
+        )
+    )

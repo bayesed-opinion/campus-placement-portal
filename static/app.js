@@ -1,4 +1,65 @@
-//Home Page
+// Sends the sign-in token with every request. An expired or invalid session returns to the login page.
+async function api(path, { method = 'GET', body } = {}) {
+    const headers = { Authorization: `Bearer ${localStorage.getItem('token') || ''}` };
+    if (body && !(body instanceof FormData)) {
+        headers['Content-Type'] = 'application/json';
+        body = JSON.stringify(body);
+    }
+    const res = await fetch(path, { method, headers, body });
+    if (res.status === 401) {
+        signOut();
+        throw new Error('Please sign in again.');
+    }
+    if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.message || 'Something went wrong. Please try again.');
+    }
+    return res;
+}
+
+async function apiJson(path, options) {
+    return (await api(path, options)).json();
+}
+
+function signOut() {
+    localStorage.clear();
+    router.push('/login');
+}
+
+async function saveFile(path, filename) {
+    const url = URL.createObjectURL(await (await api(path)).blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// A plain link cannot send the token, so the PDF is fetched first and then shown in the new tab.
+async function openResume(studentId) {
+    const tab = window.open('', '_blank');
+    try {
+        const url = URL.createObjectURL(await (await api(`/files/resumes/${studentId}`)).blob());
+        tab.location = url;
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (error) {
+        tab.close();
+        throw error;
+    }
+}
+
+async function exportCsv(role, filename) {
+    const { task_id: id } = await apiJson(`/${role}/export-csv`, { method: 'POST' });
+    for (let attempt = 0; attempt < 30; attempt++) {
+        const { status } = await apiJson(`/${role}/export-status/${id}`);
+        if (status === 'completed') return saveFile(`/files/exports/${id}`, filename);
+        if (status === 'failed') break;
+        await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    throw new Error('The export did not finish. Please try again later.');
+}
+
+// Home Page
 const LandingPage = {
     template: `
     <div class="d-flex flex-column align-items-center justify-content-center vh-100 text-center">
@@ -12,7 +73,7 @@ const LandingPage = {
     </div>`
 };
 
-//Login Page
+// Login Page
 const Login = {
     data() { return { username: '', password: '', message: '', isError: false } },
     template: `
@@ -47,7 +108,7 @@ const Login = {
     }
 };
 
-//Student Registration Page
+// Student Registration Page
 const RegisterStudent = {
     data() { return { form: { name: '', email: '', username: '', password: '', course: '', department: '', graduation_year: 2026, cgpa: 0, skills: '' }, message: '', isError: false } },
     template: `
@@ -88,7 +149,7 @@ const RegisterStudent = {
     }
 };
 
-//Company Registration Page
+// Company Registration Page
 const RegisterCompany = {
     data() { return { form: { name: '', email: '', username: '', password: '', industry: '', location: '' }, message: '', isError: false } },
     template: `
@@ -122,7 +183,7 @@ const RegisterCompany = {
     }
 };
 
-//Dashboard Page for Admin
+// Dashboard Page for Admin
 const AdminDashboard = {
     data() {
         return {
@@ -243,26 +304,26 @@ const AdminDashboard = {
         </div>
     </div>`,
     methods: {
-        async fetchStats() { const res = await fetch('/admin/stats'); this.stats = await res.json(); },
-        async loadCompanies() { const res = await fetch('/admin/companies'); this.companies = await res.json(); this.currentView = 'companies'; },
-        async loadDrives() { const res = await fetch('/admin/drives'); this.drives = await res.json(); this.currentView = 'drives'; },
-        async loadStudents() { const res = await fetch('/admin/students'); this.students = await res.json(); this.currentView = 'students'; },
-        async loadApplications() { const res = await fetch('/admin/applications'); this.applications = await res.json(); this.currentView = 'apps'; },
-        async viewHistory(id) { const res = await fetch('/admin/student/history/'+id); this.selectedHistory = await res.json(); this.currentView = 'history'; },
-        async cancelApp(id) { if(confirm("Cancel globally?")) { await fetch('/admin/application/cancel/'+id, {method:'POST'}); this.loadApplications(); } },
-        async companyAction(id, action) { await fetch('/admin/company/action/' + id, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ action }) }); this.loadCompanies(); this.fetchStats(); },
-        async driveAction(id, action) { await fetch('/admin/drive/action/' + id, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ action }) }); this.loadDrives(); this.fetchStats(); },
-        async studentAction(id, action) { await fetch('/admin/student/action/' + id, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ action }) }); this.loadStudents(); },
-        logout() { localStorage.clear(); this.$router.push('/login'); }
+        async fetchStats() { this.stats = await apiJson('/admin/stats'); },
+        async loadCompanies() { this.companies = await apiJson('/admin/companies'); this.currentView = 'companies'; },
+        async loadDrives() { this.drives = await apiJson('/admin/drives'); this.currentView = 'drives'; },
+        async loadStudents() { this.students = await apiJson('/admin/students'); this.currentView = 'students'; },
+        async loadApplications() { this.applications = await apiJson('/admin/applications'); this.currentView = 'apps'; },
+        async viewHistory(id) { this.selectedHistory = await apiJson(`/admin/student/history/${id}`); this.currentView = 'history'; },
+        async cancelApp(id) { if (confirm("Cancel this application?")) { await api(`/admin/application/cancel/${id}`, { method: 'POST' }); await this.loadApplications(); } },
+        async companyAction(id, action) { await api(`/admin/company/action/${id}`, { method: 'POST', body: { action } }); await this.loadCompanies(); await this.fetchStats(); },
+        async driveAction(id, action) { await api(`/admin/drive/action/${id}`, { method: 'POST', body: { action } }); await this.loadDrives(); await this.fetchStats(); },
+        async studentAction(id, action) { await api(`/admin/student/action/${id}`, { method: 'POST', body: { action } }); await this.loadStudents(); },
+        logout() { signOut(); }
     },
     mounted() { this.fetchStats(); }
 };
 
-//Dashboard Page for Company
+// Dashboard Page for Company
 const CompanyDashboard = {
     data() {
         return {
-            company: { name: '', status: '', id: null, company_id: null }, 
+            company: { name: '', status: '' }, 
             stats: { job_postings: 0, applications: 0, shortlisted: 0, placed: 0 },
             drives: [], applicants: [], selectedDrive: null, currentView: 'default',
             newDrive: {title:'', salary:'', cgpa_requirement:0, experience:0, skills:'', deadline:'', description:''}
@@ -295,7 +356,7 @@ const CompanyDashboard = {
                     <thead><tr><th>Student</th><th>CGPA</th><th>Exp</th><th>Skills</th><th>Resume</th><th>Status</th><th>Actions</th></tr></thead>
                     <tbody><tr v-for="a in applicants" :key="a.id">
                         <td>{{a.name}}</td><td>{{a.cgpa}}</td><td>{{a.exp}} Yrs</td><td>{{a.skills}}</td>
-                        <td><a v-if="a.resume" :href="'/uploads/resumes/'+a.resume" target="_blank" class="btn btn-link btn-sm text-info fw-bold">View PDF</a><span v-else class="text-muted">N/A</span></td>
+                        <td><button v-if="a.has_resume" @click="openResume(a.student_id)" class="btn btn-link btn-sm text-info fw-bold">View PDF</button><span v-else class="text-muted">N/A</span></td>
                         <td><span class="badge bg-secondary">{{a.status}}</span></td>
                         <td>
                             <button v-if="a.status==='applied'" @click="updateApp(a.id, 'shortlisted')" class="btn btn-primary btn-sm me-1">Shortlist</button>
@@ -341,73 +402,38 @@ const CompanyDashboard = {
         </div>
     </div>`,
     methods: {
-        async fetchDashboard() { 
-            const p = JSON.parse(atob(localStorage.getItem('token').split('.')[1]));
-            const res = await fetch('/company/dashboard-data/' + (p.sub || p.user_id));
-            const data = await res.json(); 
-            this.company = data; 
-            this.stats = data.stats;
+        openResume,
+        async fetchDashboard() { this.company = await apiJson('/company/dashboard-data'); this.stats = this.company.stats; },
+        async loadDrives() { this.drives = await apiJson('/company/my-drives'); this.currentView = 'manage'; },
+        async viewApplicants(drive) { this.selectedDrive = drive; this.applicants = await apiJson(`/company/drive-applicants/${drive.id}`); this.currentView = 'details'; },
+        async updateApp(id, status, feedback = '', schedule = '') {
+            await api(`/company/application/action/${id}`, { method: 'POST', body: { status, feedback, schedule } });
+            await this.viewApplicants(this.selectedDrive);
+            await this.fetchDashboard();
         },
-        async loadDrives() { const res = await fetch('/company/my-drives/'+this.company.company_id); this.drives = await res.json(); this.currentView = 'manage'; },
-        async viewApplicants(drive) { this.selectedDrive = drive; const res = await fetch('/company/drive-applicants/'+drive.id); this.applicants = await res.json(); this.currentView = 'details'; },
-        async updateApp(id, status, feedback='', schedule='') { 
-            await fetch('/company/application/action/'+id, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({status, feedback, schedule})}); 
-            this.viewApplicants(this.selectedDrive); 
-            this.fetchDashboard(); 
+        async rejectApp(id) { const f = prompt("Reason for rejection:"); if (f) await this.updateApp(id, 'rejected', f); },
+        async scheduleInt(id, selectedDate) {
+            if (!selectedDate) { alert("Please select a date."); return; }
+            await this.updateApp(id, 'interview', '', selectedDate);
         },
-        async rejectApp(id) { const f = prompt("Reason for rejection:"); if(f) this.updateApp(id, 'rejected', f); },
-        async scheduleInt(id, selectedDate) { 
-            if(!selectedDate) {
-                alert("Please select a date from the calendar!");
-                return;
-            }
-            this.updateApp(id, 'interview', '', selectedDate); 
+        async closeJob(id) { await api(`/company/drive/close/${id}`, { method: 'POST' }); await this.loadDrives(); },
+        async handlePostDrive() {
+            const { message } = await apiJson('/company/create-drive', { method: 'POST', body: this.newDrive });
+            alert(message);
+            this.currentView = 'default';
+            await this.fetchDashboard();
         },
-        async closeJob(id) { await fetch('/company/drive/close/'+id, {method:'POST'}); this.loadDrives(); },
-        async handlePostDrive() { await fetch('/company/create-drive', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({...this.newDrive, company_id:this.company.company_id})}); this.currentView = 'default'; this.fetchDashboard(); },
-        async exportCSV() {
-            try {
-                const res = await fetch('/company/export-csv/' + this.company.company_id, { method: 'POST' });
-                const data = await res.json();
-                alert(data.message); 
-                const checkInterval = setInterval(async () => {
-                    const statusRes = await fetch('/company/export-status/' + data.task_id);
-                    const statusData = await statusRes.json();
-                    if (statusData.status === 'completed') {
-                        clearInterval(checkInterval);
-                        alert("Company recruitment data export complete! Your download is starting.");
-                        const fileUrl = '/static/downloads/export_company_' + this.company.company_id + '.csv';
-                        const fileRes = await fetch(fileUrl);
-                        if (fileRes.ok) {
-                            const blob = await fileRes.blob();
-                            const downloadUrl = window.URL.createObjectURL(blob);
-                            const link = document.createElement('a');
-                            link.href = downloadUrl;
-                            link.download = 'Company_Recruitment_History.csv'; 
-                            document.body.appendChild(link);
-                            link.click();
-                            document.body.removeChild(link);
-                            window.URL.revokeObjectURL(downloadUrl);
-                        }
-                    } else if (statusData.status === 'failed') {
-                        clearInterval(checkInterval);
-                        alert("The background export job failed. Please contact the administrator.");
-                    }
-                }, 2000);
-            } catch (error) {
-                alert("Connection failed. Ensure the server and Celery worker are running.");
-            }
-        },
-        logout() { localStorage.clear(); this.$router.push('/login'); }
+        async exportCSV() { await exportCsv('company', 'recruitment-history.csv'); },
+        logout() { signOut(); }
     },
     mounted() { this.fetchDashboard(); }
 };
 
-//Dashboard Page for Student
+// Dashboard Page for Student
 const StudentDashboard = {
     data() {
         return {
-            student: { stats: { active_drives: 0, applied_jobs: 0 }, profile: {}, name: '', student_id: null }, 
+            student: { stats: { active_drives: 0, applied_jobs: 0 }, profile: {}, name: '' }, 
             drives: [], apps: [], searchQuery: '', currentView: 'default',
             resumeFile: null, dummyDoc: null
         }
@@ -517,79 +543,40 @@ const StudentDashboard = {
         </div>
     </div>`,
     methods: {
-        async fetchDashboard() { 
-            const p = JSON.parse(atob(localStorage.getItem('token').split('.')[1]));
-            const res = await fetch('/student/dashboard-data/' + (p.sub || p.user_id));
-            const data = await res.json(); this.student = data; 
-        },
-        async loadDrives() { const res = await fetch('/admin/drives'); const data = await res.json(); this.drives = data.approved; this.currentView = 'browse'; },
-        async loadStatus() { const res = await fetch('/student/my-applications/'+this.student.student_id); this.apps = await res.json(); this.currentView = 'status'; },
+        async fetchDashboard() { this.student = await apiJson('/student/dashboard-data'); },
+        async loadDrives() { this.drives = await apiJson('/student/drives'); this.currentView = 'browse'; },
+        async loadStatus() { this.apps = await apiJson('/student/my-applications'); this.currentView = 'status'; },
         onFileChange(e) { this.resumeFile = e.target.files[0]; },
         async saveProfile() {
-            if(this.resumeFile) {
-                const fd = new FormData(); 
-                fd.append('resume', this.resumeFile);
-                await fetch('/student/upload-resume/'+this.student.student_id, {method:'POST', body:fd});
+            if (this.resumeFile) {
+                const body = new FormData();
+                body.append('resume', this.resumeFile);
+                await api('/student/upload-resume', { method: 'POST', body });
+                this.resumeFile = null;
             }
-            await fetch('/student/update-profile/'+this.student.student_id, {
-                method:'PUT', 
-                headers:{'Content-Type':'application/json'}, 
-                body:JSON.stringify({...this.student.profile, name:this.student.name, email:this.student.email})
-            });
-            alert("Profile Updated Successfully!"); 
-            this.currentView = 'default'; 
-            this.fetchDashboard();
+            const { name, email, profile } = this.student;
+            const { message } = await apiJson('/student/update-profile', { method: 'PUT', body: { ...profile, name, email } });
+            alert(message);
+            this.currentView = 'default';
+            await this.fetchDashboard();
         },
-        async apply(did) { 
-            const res = await fetch('/student/apply/'+did, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({student_id:this.student.student_id})}); 
-            const data = await res.json(); alert(data.message); this.fetchDashboard(); 
+        async apply(id) {
+            const { message } = await apiJson(`/student/apply/${id}`, { method: 'POST' });
+            alert(message);
+            await this.fetchDashboard();
         },
         viewDoc(title, msg, app) { this.dummyDoc = { title, msg, job: app.job_title, company: app.company_name, salary: app.salary }; },
         downloadPDF() {
             window.print();
         },
-        async exportCSV() {
-            try {
-                const res = await fetch('/student/export-csv/' + this.student.student_id, { method: 'POST' });
-                const data = await res.json();
-                alert(data.message); 
-                const checkInterval = setInterval(async () => {
-                    const statusRes = await fetch('/student/export-status/' + data.task_id);
-                    const statusData = await statusRes.json();
-                    if (statusData.status === 'completed') {
-                        clearInterval(checkInterval); 
-                        alert("Batch job complete! Downloading your CSV...");
-                        const fileUrl = '/static/downloads/export_student_' + this.student.student_id + '.csv';
-                        const fileRes = await fetch(fileUrl);
-                        if (fileRes.ok) {
-                            const blob = await fileRes.blob();
-                            const downloadUrl = window.URL.createObjectURL(blob);
-                            const link = document.createElement('a');
-                            link.href = downloadUrl;
-                            link.download = 'My_Placement_History.csv'; 
-                            document.body.appendChild(link);
-                            link.click();
-                            document.body.removeChild(link);
-                            window.URL.revokeObjectURL(downloadUrl); 
-                        } else {
-                            alert("Error: File was generated but couldn't be fetched from the server.");
-                        }
-                    } else if (statusData.status === 'failed') {
-                        clearInterval(checkInterval); 
-                        alert("CSV Export failed. Please try again.");
-                    }
-                }, 2000);
-            } catch (error) {
-                alert("Error connecting to the server.");
-            }
-        },
-        async respondOffer(id, accept) { await fetch('/student/offer-response/'+id, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({accept})}); this.loadStatus(); },
-        logout() { localStorage.clear(); this.$router.push('/login'); }
+        async exportCSV() { await exportCsv('student', 'placement-history.csv'); },
+        async respondOffer(id, accept) { await api(`/student/offer-response/${id}`, { method: 'POST', body: { accept } }); await this.loadStatus(); },
+        logout() { signOut(); }
     },
     mounted() { this.fetchDashboard(); }
 };
 
-//Defining Routes
+// Defining Routes
 const routes = [
     { path: '/', component: LandingPage },
     { path: '/login', component: Login },
@@ -600,12 +587,13 @@ const routes = [
     { path: '/student-dashboard', component: StudentDashboard }
 ];
 
-//Setting up Vue App
+// Setting up Vue App
 const router = VueRouter.createRouter({ history: VueRouter.createWebHashHistory(), routes });
 const app = Vue.createApp({
     data() { return { showAbout: false } },
     computed: { isDashboard() { return this.$route.path.includes('dashboard'); } }
 });
+app.config.errorHandler = error => { console.error(error); alert(error.message); };
 app.use(router);
 app.mount('#app');
 

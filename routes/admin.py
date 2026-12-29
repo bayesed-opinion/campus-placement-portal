@@ -1,153 +1,177 @@
-#Importing libraries and modules
-from extensions import cache
-from flask import Blueprint,jsonify,request
-from models import db
-from models.user import User
-from models.student import Student
-from models.company import Company
-from models.drive import Drive
-from models.application import Application
+from flask import Blueprint, abort, jsonify
 
-#Blueprint for Admin routes
-admin_bp=Blueprint('admin',__name__)
+from cache_keys import cached, data_changed
+from models import Application, Company, Drive, Student, User, db
+from security import require_role
+from validation import choice, json_body
 
-#Statistics for Admin Dashboard
-@admin_bp.route('/stats',methods=['GET'])
-@cache.cached(timeout=120)
+admin_bp = Blueprint("admin", __name__)
+admin_bp.before_request(require_role("admin"))
+
+
+@admin_bp.get("/stats")
+@cached("admin", "stats")
 def get_stats():
-    return jsonify({
-        "total_students": Student.query.count(),
-        "total_companies": Company.query.count(),
-        "total_drives": Drive.query.count(),
-        "total_applications": Application.query.count()
-    }),200
+    return jsonify(
+        total_students=Student.query.count(),
+        total_companies=Company.query.count(),
+        total_drives=Drive.query.count(),
+        total_applications=Application.query.count(),
+    )
 
-#Managing Companies
-@admin_bp.route('/companies',methods=['GET'])
-@cache.cached(timeout=120)
+
+@admin_bp.get("/companies")
+@cached("admin", "companies")
 def get_companies():
-    all_companies=db.session.query(Company, User).join(User, Company.user_id == User.id).all()
-    pending,approved,blacklisted=[],[],[]
-    for company, user in all_companies:
-        data={
-            "id": company.id, "name": company.name, "username": user.username,
-            "email": user.email, "industry": company.industry, "location": company.location,
-            "status": company.status, "active": user.active,
-            "drive_count": len(company.drives)
-        }
-        if not user.active: 
-            blacklisted.append(data)
-        elif company.status=='pending': 
-            pending.append(data)
-        else: 
-            approved.append(data)
-    return jsonify({"pending": pending, "approved": approved, "blacklisted": blacklisted}), 200
+    groups = {"pending": [], "approved": [], "blacklisted": []}
+    for company, user in db.session.query(Company, User).join(User, Company.user_id == User.id):
+        group = "blacklisted" if not user.active else "pending" if company.status == "pending" else "approved"
+        groups[group].append(
+            {
+                "id": company.id,
+                "name": company.name,
+                "username": user.username,
+                "email": user.email,
+                "industry": company.industry,
+                "location": company.location,
+                "status": company.status,
+                "active": user.active,
+                "drive_count": len(company.drives),
+            }
+        )
+    return jsonify(groups)
 
-#Managing Drives
-@admin_bp.route('/drives',methods=['GET'])
-@cache.cached(timeout=120) 
+
+@admin_bp.get("/drives")
+@cached("admin", "drives")
 def get_drives():
-    all_drives=Drive.query.all()
-    pending,active,past=[],[],[]
-    for d in all_drives:
-        data={
-            "id": d.id, "company_name": d.company.name, "title": d.title,
-            "salary": d.salary, "cgpa": d.cgpa_requirement, "deadline": str(d.deadline),
-            "status": d.status, "desc": d.description, "exp": d.experience_required,
-            "skills": d.skills_required
-        }
-        if d.status=='pending': 
-            pending.append(data) 
-        elif d.status=='approved': 
-            active.append(data)
-        else: 
-            past.append(data)
-    return jsonify({"pending": pending, "approved": active, "blacklisted": past}), 200
+    groups = {"pending": [], "approved": [], "blacklisted": []}
+    for drive in Drive.query:
+        group = drive.status if drive.status in ("pending", "approved") else "blacklisted"
+        groups[group].append(
+            {
+                "id": drive.id,
+                "company_name": drive.company.name,
+                "title": drive.title,
+                "salary": drive.salary,
+                "cgpa": drive.cgpa_requirement,
+                "deadline": str(drive.deadline),
+                "status": drive.status,
+                "desc": drive.description,
+                "exp": drive.experience_required,
+                "skills": drive.skills_required,
+            }
+        )
+    return jsonify(groups)
 
-#Managing Students
-@admin_bp.route('/students',methods=['GET'])
-@cache.cached(timeout=120)
+
+@admin_bp.get("/students")
+@cached("admin", "students")
 def get_students():
-    students=db.session.query(Student, User).join(User, Student.user_id == User.id).all()
-    return jsonify([{
-        "id": s.id, "name": u.name, "email": u.email, "course": s.course,
-        "dept": s.department, "cgpa": s.cgpa, "active": u.active,
-        "skills": s.skills, "exp": s.experience, "resume": s.resume
-    } for s, u in students]), 200
+    students = db.session.query(Student, User).join(User, Student.user_id == User.id)
+    return jsonify(
+        [
+            {
+                "id": student.id,
+                "name": user.name,
+                "email": user.email,
+                "course": student.course,
+                "dept": student.department,
+                "cgpa": student.cgpa,
+                "active": user.active,
+                "skills": student.skills,
+                "exp": student.experience,
+                "has_resume": bool(student.resume),
+            }
+            for student, user in students
+        ]
+    )
 
-#Student Application History
-@admin_bp.route('/student/history/<int:student_id>', methods=['GET'])
-def get_student_history(student_id): 
-    apps=Application.query.filter_by(student_id=student_id).all()
-    return jsonify([{
-        "title": a.drive.title, "company": a.drive.company.name, 
-        "status": a.status, "date": str(a.date_applied)
-    } for a in apps]), 200
 
-#Managing Applications
-@admin_bp.route('/applications',methods=['GET'])
-@cache.cached(timeout=120)
+@admin_bp.get("/student/history/<int:student_id>")
+def get_student_history(student_id):
+    applications = Application.query.filter_by(student_id=student_id)
+    return jsonify(
+        [
+            {
+                "title": a.drive.title,
+                "company": a.drive.company.name,
+                "status": a.status,
+                "date": str(a.date_applied),
+            }
+            for a in applications
+        ]
+    )
+
+
+@admin_bp.get("/applications")
+@cached("admin", "applications")
 def get_all_applications():
-    apps=Application.query.all()
-    return jsonify([{
-        "id": a.id, "student": a.student.user.name, "company": a.drive.company.name,
-        "role": a.drive.title, "status": a.status
-    } for a in apps]), 200
+    return jsonify(
+        [
+            {
+                "id": a.id,
+                "student": a.student.user.name,
+                "company": a.drive.company.name,
+                "role": a.drive.title,
+                "status": a.status,
+            }
+            for a in Application.query
+        ]
+    )
 
-#Application Cancellation by Admin
-@admin_bp.route('/application/cancel/<int:app_id>',methods=['POST'])
-def cancel_application(app_id): 
-    app=Application.query.get_or_404(app_id)
-    app.status='cancelled by admin'
+
+@admin_bp.post("/application/cancel/<int:app_id>")
+def cancel_application(app_id):
+    application = db.get_or_404(Application, app_id, description="Application not found.")
+    application.status = "cancelled by admin"
     db.session.commit()
-    cache.clear()
-    return jsonify({"message": "Application cancelled globally"}), 200
+    data_changed(company=application.drive.company, student=application.student)
+    return jsonify(message="Application cancelled")
 
-#Company Status Management
-@admin_bp.route('/company/action/<int:company_id>',methods=['POST'])
+
+@admin_bp.post("/company/action/<int:company_id>")
 def company_action(company_id):
-    data=request.get_json()
-    action,company=data.get('action'),Company.query.get_or_404(company_id)
-    user=User.query.get(company.user_id)
-    if action=='approve': 
-        company.status='approved' 
-        user.active=True
-    elif action=='reject': 
-        db.session.delete(company); 
+    company = db.get_or_404(Company, company_id, description="Company not found.")
+    action = choice(json_body(), "action", {"approve", "reject", "blacklist", "activate"})
+    user = company.user
+    if action in ("approve", "activate"):
+        company.status = "approved"
+        user.active = True
+    elif action == "blacklist":
+        user.active = False
+    elif company.status != "pending":
+        abort(409, description="Only a pending company can be rejected. Blacklist it instead.")
+    else:
+        db.session.delete(company)
         db.session.delete(user)
-    elif action=='blacklist': 
-        user.active=False
-    elif action=='activate': 
-        user.active=True 
-        company.status='approved'
     db.session.commit()
-    cache.clear()
-    return jsonify({"message": "Success"}), 200
+    data_changed(company=None if action == "reject" else company, all_students=True)
+    return jsonify(message="Success")
 
-#Drive Status Management
-@admin_bp.route('/drive/action/<int:drive_id>',methods=['POST'])
+
+@admin_bp.post("/drive/action/<int:drive_id>")
 def admin_drive_action(drive_id):
-    data=request.get_json()
-    action,drive=data.get('action'),Drive.query.get_or_404(drive_id)
-    if action=='approve': 
-        drive.status='approved'
-    elif action=='reject': 
+    drive = db.get_or_404(Drive, drive_id, description="Drive not found.")
+    action = choice(json_body(), "action", {"approve", "reject", "blacklist"})
+    company = drive.company
+    if action == "approve":
+        drive.status = "approved"
+    elif action == "blacklist":
+        drive.status = "closed"
+    elif drive.status != "pending":
+        abort(409, description="Only a pending drive can be rejected. Close it instead.")
+    else:
         db.session.delete(drive)
-    elif action=='blacklist': 
-        drive.status='closed'
     db.session.commit()
-    cache.clear()
-    return jsonify({"message": "Success"}), 200
+    data_changed(company=company, all_students=True)
+    return jsonify(message="Success")
 
-#Student Status Management
-@admin_bp.route('/student/action/<int:student_id>',methods=['POST'])
+
+@admin_bp.post("/student/action/<int:student_id>")
 def student_action(student_id):
-    data=request.get_json()
-    action=data.get('action')
-    student=Student.query.get_or_404(student_id)
-    user=User.query.get(student.user_id)
-    user.active=(action=='activate')
+    student = db.get_or_404(Student, student_id, description="Student not found.")
+    student.user.active = choice(json_body(), "action", {"activate", "blacklist"}) == "activate"
     db.session.commit()
-    cache.clear()
-    return jsonify({"message": "Success"}), 200
-
+    data_changed(student=student)
+    return jsonify(message="Success")
