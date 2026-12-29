@@ -1,120 +1,149 @@
-#Importing libraries and modules
-from extensions import cache
-from flask import Blueprint, jsonify, request, current_app
-from models import db, Company, Drive, Application, Student
-from datetime import datetime
-import os
-from celery.result import AsyncResult
+from flask import Blueprint, abort, g, jsonify
+
+from cache_keys import cached, data_changed
+from clock import today
+from exports import export_status, start_export
+from models import Application, Company, Drive, db
+from security import require_role
 from tasks import export_company_csv
+from validation import InvalidInput, choice, day, json_body, number, text
 
-#Blueprint for Company dashboard
-company_bp=Blueprint('company', __name__)
+# What a company may do next with an application. "placed" is set by the student accepting an offer.
+NEXT_STATUS = {
+    "applied": {"shortlisted", "rejected"},
+    "shortlisted": {"interview", "rejected"},
+    "interview": {"interview", "offered", "rejected"},
+    "offered": {"rejected"},
+}
 
-#Statistics for Company dashboard
-@company_bp.route('/dashboard-data/<int:user_id>',methods=['GET'])
-@cache.cached(timeout=120, query_string=True) 
-def get_dashboard_data(user_id):
-    company=Company.query.filter_by(user_id=user_id).first_or_404()
-    drives=Drive.query.filter_by(company_id=company.id).all()
-    drive_ids=[d.id for d in drives]
-    return jsonify({
-        "company_id": company.id, "name": company.name, "status": company.status,
-        "stats": {
-            "job_postings": len(drives),
-            "applications": Application.query.filter(Application.job_id.in_(drive_ids)).count(),
-            "shortlisted": Application.query.filter(Application.job_id.in_(drive_ids), Application.status == 'shortlisted').count(),
-            "placed": Application.query.filter(Application.job_id.in_(drive_ids), Application.status == 'placed').count()
-        }
-    }), 200
+company_bp = Blueprint("company", __name__)
+company_bp.before_request(require_role("company"))
 
-#Posting new placement drive 
-@company_bp.route('/create-drive',methods=['POST'])
-def create_drive():
-    data=request.get_json()
-    deadline_date=datetime.strptime(data['deadline'], '%Y-%m-%d').date()
-    new_drive=Drive(
-        company_id=data['company_id'], title=data['title'], salary=data['salary'],
-        cgpa_requirement=data['cgpa_requirement'], experience_required=data.get('experience', 0),
-        skills_required=data['skills'], deadline=deadline_date,
-        description=data.get('description', ''), status='pending'
+
+def own_company():
+    return Company.query.filter_by(user_id=g.user.id).first_or_404("Company not found.")
+
+
+def own_drive(drive_id):
+    return Drive.query.filter_by(id=drive_id, company_id=own_company().id).first_or_404("Drive not found.")
+
+
+def received_applications(company):
+    return Application.query.join(Drive).filter(Drive.company_id == company.id)
+
+
+@company_bp.get("/dashboard-data")
+@cached("company", "dashboard")
+def get_dashboard_data():
+    company = own_company()
+    applications = received_applications(company)
+    return jsonify(
+        name=company.name,
+        status=company.status,
+        stats={
+            "job_postings": len(company.drives),
+            "applications": applications.count(),
+            "shortlisted": applications.filter(Application.status == "shortlisted").count(),
+            "placed": applications.filter(Application.status == "placed").count(),
+        },
     )
-    db.session.add(new_drive)
+
+
+@company_bp.post("/create-drive")
+def create_drive():
+    company, data = own_company(), json_body()
+    deadline = day(data, "deadline")
+    if deadline < today():
+        raise InvalidInput("The deadline cannot be in the past.")
+    db.session.add(
+        Drive(
+            company_id=company.id,
+            title=text(data, "title", 100),
+            salary=number(data, "salary", 0, 100_000_000, int),
+            cgpa_requirement=number(data, "cgpa_requirement", 0, 10),
+            experience_required=number(data, "experience", 0, 60, int, default=0),
+            skills_required=text(data, "skills", 200),
+            deadline=deadline,
+            description=text(data, "description", 5000, required=False),
+            status="pending",
+        )
+    )
     db.session.commit()
-    cache.clear()
-    return jsonify({"message": "Drive posted successfully!"}), 201
+    data_changed(company=company)
+    return jsonify(message="Drive posted. It will open once an admin approves it."), 201
 
-#Managing placement drives
-@company_bp.route('/my-drives/<int:company_id>', methods=['GET'])
-@cache.cached(timeout=120, query_string=True)
-def get_my_drives(company_id):
-    drives=Drive.query.filter_by(company_id=company_id).all()
-    return jsonify([{
-        "id": d.id, 
-        "title": d.title, 
-        "status": d.status, 
-        "deadline": d.deadline.isoformat() if d.deadline else None,
-        "applicants_count": len(d.all_applications)
-    } for d in drives]), 200
 
-#Managing applications for a drive
-@company_bp.route('/drive-applicants/<int:drive_id>',methods=['GET'])
-@cache.cached(timeout=120, query_string=True)
-def get_drive_applicants(drive_id): 
-    apps=Application.query.filter_by(job_id=drive_id).all()
-    return jsonify([{
-        "id": a.id, "name": a.student.user.name, "cgpa": a.student.cgpa, 
-        "exp": a.student.experience, "resume": a.student.resume,
-        "skills": a.student.skills, "status": a.status, "email": a.student.user.email,
-        "interview_schedule": a.interview_schedule.isoformat() if a.interview_schedule else None
-    } for a in apps]), 200
+@company_bp.get("/my-drives")
+@cached("company", "drives")
+def get_my_drives():
+    return jsonify(
+        [
+            {
+                "id": drive.id,
+                "title": drive.title,
+                "status": drive.status,
+                "deadline": drive.deadline.isoformat(),
+                "applicants_count": len(drive.all_applications),
+            }
+            for drive in own_company().drives
+        ]
+    )
 
-#Managing application status and interview scheduling
-@company_bp.route('/application/action/<int:app_id>',methods=['POST'])
+
+@company_bp.get("/drive-applicants/<int:drive_id>")
+def get_drive_applicants(drive_id):
+    return jsonify(
+        [
+            {
+                "id": a.id,
+                "student_id": a.student_id,
+                "name": a.student.user.name,
+                "email": a.student.user.email,
+                "cgpa": a.student.cgpa,
+                "exp": a.student.experience,
+                "skills": a.student.skills,
+                "has_resume": bool(a.student.resume),
+                "status": a.status,
+                "interview_schedule": a.interview_schedule.isoformat() if a.interview_schedule else None,
+            }
+            for a in own_drive(drive_id).all_applications
+        ]
+    )
+
+
+@company_bp.post("/application/action/<int:app_id>")
 def application_action(app_id):
-    data=request.get_json()
-    app=Application.query.get_or_404(app_id)
-    app.status=data.get('status')
-    if 'feedback' in data: 
-        app.feedback=data['feedback']
-    if 'schedule' in data and data['schedule']:
-        try:
-            app.interview_schedule=datetime.strptime(data['schedule'], '%Y-%m-%d').date()
-        except ValueError:
-            app.interview_schedule=None 
-    else:
-        app.interview_schedule=None
+    company = own_company()
+    application = (
+        received_applications(company).filter(Application.id == app_id).first_or_404("Application not found.")
+    )
+    data = json_body()
+    status = choice(data, "status", {"shortlisted", "interview", "offered", "rejected"})
+    if status not in NEXT_STATUS.get(application.status, set()):
+        abort(409, description=f"An application that is {application.status} cannot be changed to {status}.")
+    application.interview_schedule = day(data, "schedule") if status == "interview" else None
+    if "feedback" in data:
+        application.feedback = text(data, "feedback", 2000, required=False)
+    application.status = status
     db.session.commit()
-    cache.clear()
-    return jsonify({"message": "Status updated"}), 200
+    data_changed(company=company, student=application.student)
+    return jsonify(message="Status updated")
 
-#Closing a drive
-@company_bp.route('/drive/close/<int:drive_id>',methods=['POST'])
+
+@company_bp.post("/drive/close/<int:drive_id>")
 def close_drive(drive_id):
-    drive=Drive.query.get_or_404(drive_id)
-    drive.status='closed'
+    drive = own_drive(drive_id)
+    drive.status = "closed"
     db.session.commit()
-    cache.clear()
-    return jsonify({"message": "Drive closed"}), 200
+    data_changed(company=drive.company, all_students=True)
+    return jsonify(message="Drive closed")
 
-#Exporting placement drive history to CSV
-@company_bp.route('/export-csv/<int:company_id>',methods=['POST'])
-def trigger_company_export(company_id):
-    filename=f"export_company_{company_id}.csv"
-    filepath=os.path.join(current_app.config['CSV_FOLDER'], filename)
-    task=export_company_csv.delay(company_id, filepath)
-    return jsonify({
-        "message": "Exporting. You will be notified when done.", 
-        "task_id": task.id
-    }), 202
 
-#Checking export status
-@company_bp.route('/export-status/<task_id>',methods=['GET'])
-def get_company_export_status(task_id):
-    task_result=AsyncResult(task_id)
-    if task_result.state=='SUCCESS':
-        return jsonify({"status": "completed"}), 200
-    elif task_result.state=='FAILURE':
-        return jsonify({"status": "failed"}), 500
-    else:
-        return jsonify({"status": "pending"}), 202
+@company_bp.post("/export-csv")
+def trigger_company_export():
+    return start_export(export_company_csv, own_company().id)
 
+
+@company_bp.get("/export-status/<export_id>")
+def get_company_export_status(export_id):
+    return export_status(export_id)

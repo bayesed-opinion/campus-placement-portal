@@ -1,95 +1,87 @@
-#Importing libraries and modules
-from flask import Blueprint, request, jsonify, current_app
+from flask import Blueprint, jsonify
+from sqlalchemy.exc import IntegrityError
 from werkzeug.security import check_password_hash, generate_password_hash
-import jwt
-import datetime
-from models import db
-from models.user import User
-from models.student import Student
-from models.company import Company
 
-#Blueprint for authentication routes
-auth_bp = Blueprint('auth', __name__)
+from cache_keys import data_changed
+from models import Company, Student, User, db
+from security import issue_token
+from validation import InvalidInput, email, json_body, number, text
 
-#Role-based user login route with JWT token
-@auth_bp.route('/login',methods=['POST'])
+MIN_PASSWORD_LENGTH = 8
+
+auth_bp = Blueprint("auth", __name__)
+
+
+@auth_bp.post("/login")
 def login():
-    data=request.get_json()
-    if not data or not data.get('username') or not data.get('password'):
-        return jsonify({"message": "Please enter the fields correctly"}), 400
-    user = User.query.filter_by(username=data.get('username')).first()
-    if not user or not check_password_hash(user.password, data.get('password')):
-        return jsonify({"message": "Invalid username or password"}), 401
+    data = json_body()
+    username, password = data.get("username"), data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
+        raise InvalidInput("Please enter your username and password.")
+    user = User.query.filter_by(username=username).first()
+    if not user or not check_password_hash(user.password, password):
+        return jsonify(message="Invalid username or password"), 401
     if not user.active:
-        return jsonify({"message": "Account is blacklisted. Please contact admin."}), 403 
-    if user.role=='company':
-        company_profile=Company.query.filter_by(user_id=user.id).first()
-        if company_profile and company_profile.status != 'approved':
-            return jsonify({"message": "Admin approval pending. Please wait."}), 403 
-    token=jwt.encode({
-        'sub': user.id, 
-        'role': user.role,
-        'exp': datetime.datetime.utcnow() + datetime.timedelta(hours=24)
-    }, current_app.config['SECRET_KEY'], algorithm="HS256")
-    return jsonify({
-        "token": token,
-        "role": user.role,
-        "message": "Login successful"
-    }), 200
+        return jsonify(message="Account is blacklisted. Please contact admin."), 403
+    if user.role == "company" and user.company.status != "approved":
+        return jsonify(message="Admin approval pending. Please wait."), 403
+    return jsonify(token=issue_token(user), role=user.role, message="Login successful")
 
-#Student Registration
-@auth_bp.route('/register/student',methods=['POST'])
+
+def new_user(data, role):
+    password = data.get("password")
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
+        raise InvalidInput(f"Password must have at least {MIN_PASSWORD_LENGTH} characters.")
+    return User(
+        name=text(data, "name", 100),
+        email=email(data),
+        username=text(data, "username", 50),
+        password=generate_password_hash(password),
+        role=role,
+    )
+
+
+def register(user, profile):
+    # The database decides whether the name is free, so two simultaneous requests cannot both succeed.
+    db.session.add(user)
+    try:
+        db.session.flush()
+        profile.user_id = user.id
+        db.session.add(profile)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify(message="That username or email is already registered."), 409
+    data_changed()
+    return None
+
+
+@auth_bp.post("/register/student")
 def register_student():
-    data=request.get_json()
-    if User.query.filter_by(username=data.get('username')).first():
-        return jsonify({"message": "Username already exists"}), 400
-    hashed_pw=generate_password_hash(data.get('password'))
-    new_user=User(
-        name=data.get('name'),
-        email=data.get('email'),
-        username=data.get('username'),
-        password=hashed_pw,
-        role='student'
+    data = json_body()
+    user = new_user(data, "student")
+    student = Student(
+        course=text(data, "course", 100),
+        department=text(data, "department", 100),
+        graduation_year=number(data, "graduation_year", 1950, 2100, int),
+        cgpa=number(data, "cgpa", 0, 10),
+        skills=text(data, "skills", 200),
+        experience=0,
     )
-    db.session.add(new_user)
-    db.session.flush()
-    new_student=Student(
-        user_id=new_user.id,
-        course=data.get('course'),
-        department=data.get('department'),
-        graduation_year=data.get('graduation_year'),
-        cgpa=data.get('cgpa'),
-        skills=data.get('skills'),
-        experience=0
-    )
-    db.session.add(new_student)
-    db.session.commit()
-    return jsonify({"message": "Registration successful. You can now login."}), 201
+    return register(user, student) or (jsonify(message="Registration successful. You can now login."), 201)
 
-#Company Registration
-@auth_bp.route('/register/company',methods=['POST'])
+
+@auth_bp.post("/register/company")
 def register_company():
-    data=request.get_json()
-    if User.query.filter_by(username=data.get('username')).first():
-        return jsonify({"message": "Username already exists"}), 400
-    hashed_pw = generate_password_hash(data.get('password'))
-    new_user=User(
-        name=data.get('name'),
-        email=data.get('email'),
-        username=data.get('username'),
-        password=hashed_pw,
-        role='company'
+    data = json_body()
+    user = new_user(data, "company")
+    company = Company(
+        name=user.name,
+        industry=text(data, "industry", 100),
+        location=text(data, "location", 200),
+        status="pending",
     )
-    db.session.add(new_user)
-    db.session.flush()
-    new_company=Company(
-        user_id=new_user.id,
-        name=data.get('name'),
-        industry=data.get('industry'),
-        location=data.get('location'),
-        status='pending' 
+    return register(user, company) or (
+        jsonify(message="Registration successful. Please wait for admin approval."),
+        201,
     )
-    db.session.add(new_company)
-    db.session.commit()
-    return jsonify({"message": "Registration successful. Please wait for admin approval."}), 201
-

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -q
+      - run: node --check static/app.js
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "SECRET_KEY=$(openssl rand -hex 32)" > .env
+      - run: docker compose up --build -d
+      - name: Check the site, the database and the worker
+        run: |
+          curl --fail --silent --retry 20 --retry-delay 2 --retry-all-errors -o /dev/null http://127.0.0.1:5000/
+          docker compose exec -T web flask create-admin --username ci --email ci@example.com --password ci-password
+          timeout 60 sh -c 'until docker compose exec -T worker celery -A celery_worker inspect ping; do sleep 3; done'
+      - if: failure()
+        run: docker compose logs

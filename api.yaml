@@ -1,50 +1,331 @@
-openapi: 3.0.0
+openapi: 3.0.3
 info:
   title: Placement Portal API
-  version: 1.0.0
-  description: API documentation for Placement Portal Application V2
+  version: 2.0.0
+  description: >
+    Send the token from /auth/login as "Authorization: Bearer <token>". Errors are JSON with a message:
+    400 invalid input, 401 not signed in, 403 wrong role, 404 not found or not yours, 409 not allowed
+    in the current state.
+
+security:
+  - token: []
+
+components:
+  securitySchemes:
+    token:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
 
 paths:
-
   /auth/login:
     post:
-      summary: Login user
-      description: Authenticate user and return JWT token
-
+      tags: [public]
+      summary: Sign in and get a token
+      security: []
+      responses:
+        "200":
+          description: Success
   /auth/register/student:
     post:
-      summary: Register student
-      description: Create a new student account
-
+      tags: [public]
+      summary: Create a student account
+      security: []
+      responses:
+        "201":
+          description: Success
   /auth/register/company:
     post:
-      summary: Register company
-      description: Create a new company account pending admin approval
-
+      tags: [public]
+      summary: Create a company account, pending approval
+      security: []
+      responses:
+        "201":
+          description: Success
   /admin/stats:
     get:
-      summary: Admin dashboard statistics
-
+      tags: [admin]
+      summary: Totals for the dashboard
+      responses:
+        "200":
+          description: Success
   /admin/companies:
     get:
-      summary: List all companies
-
+      tags: [admin]
+      summary: List companies by status
+      responses:
+        "200":
+          description: Success
   /admin/drives:
     get:
-      summary: List all placement drives
-
+      tags: [admin]
+      summary: List drives by status
+      responses:
+        "200":
+          description: Success
+  /admin/students:
+    get:
+      tags: [admin]
+      summary: List students
+      responses:
+        "200":
+          description: Success
+  /admin/applications:
+    get:
+      tags: [admin]
+      summary: List applications
+      responses:
+        "200":
+          description: Success
+  /admin/student/history/{student_id}:
+    get:
+      tags: [admin]
+      summary: A student's applications
+      parameters:
+        - name: student_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /admin/application/cancel/{app_id}:
+    post:
+      tags: [admin]
+      summary: Cancel an application
+      parameters:
+        - name: app_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /admin/company/action/{company_id}:
+    post:
+      tags: [admin]
+      summary: Approve, reject, blacklist or activate a company
+      parameters:
+        - name: company_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /admin/drive/action/{drive_id}:
+    post:
+      tags: [admin]
+      summary: Approve, reject or close a drive
+      parameters:
+        - name: drive_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /admin/student/action/{student_id}:
+    post:
+      tags: [admin]
+      summary: Activate or blacklist a student
+      parameters:
+        - name: student_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /company/dashboard-data:
+    get:
+      tags: [company]
+      summary: Company profile and totals
+      responses:
+        "200":
+          description: Success
   /company/create-drive:
     post:
-      summary: Create placement drive
-
-  /company/my-drives/{company_id}:
+      tags: [company]
+      summary: Post a drive, pending approval
+      responses:
+        "201":
+          description: Success
+  /company/my-drives:
     get:
-      summary: Get drives created by company
-
+      tags: [company]
+      summary: List the company's drives
+      responses:
+        "200":
+          description: Success
+  /company/drive-applicants/{drive_id}:
+    get:
+      tags: [company]
+      summary: List applicants for one of the company's drives
+      parameters:
+        - name: drive_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /company/application/action/{app_id}:
+    post:
+      tags: [company]
+      summary: Shortlist, schedule, offer or reject
+      parameters:
+        - name: app_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /company/drive/close/{drive_id}:
+    post:
+      tags: [company]
+      summary: Close a drive
+      parameters:
+        - name: drive_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /company/export-csv:
+    post:
+      tags: [company]
+      summary: Start a CSV export
+      responses:
+        "202":
+          description: Success
+  /company/export-status/{export_id}:
+    get:
+      tags: [company]
+      summary: Check an export
+      parameters:
+        - name: export_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+  /student/dashboard-data:
+    get:
+      tags: [student]
+      summary: Student profile and totals
+      responses:
+        "200":
+          description: Success
+  /student/drives:
+    get:
+      tags: [student]
+      summary: List drives open for applications
+      responses:
+        "200":
+          description: Success
   /student/apply/{drive_id}:
     post:
-      summary: Apply to placement drive
-
-  /student/my-applications/{student_id}:
+      tags: [student]
+      summary: Apply to a drive
+      parameters:
+        - name: drive_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "201":
+          description: Success
+  /student/upload-resume:
+    post:
+      tags: [student]
+      summary: Upload a resume (PDF, up to 5 MB)
+      responses:
+        "200":
+          description: Success
+  /student/update-profile:
+    put:
+      tags: [student]
+      summary: Update the profile
+      responses:
+        "200":
+          description: Success
+  /student/my-applications:
     get:
-      summary: Get student's application history
+      tags: [student]
+      summary: List the student's applications
+      responses:
+        "200":
+          description: Success
+  /student/offer-response/{app_id}:
+    post:
+      tags: [student]
+      summary: Accept or decline an offer
+      parameters:
+        - name: app_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /student/export-csv:
+    post:
+      tags: [student]
+      summary: Start a CSV export
+      responses:
+        "202":
+          description: Success
+  /student/export-status/{export_id}:
+    get:
+      tags: [student]
+      summary: Check an export
+      parameters:
+        - name: export_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
+  /files/resumes/{student_id}:
+    get:
+      tags: [files]
+      summary: Download a resume
+      parameters:
+        - name: student_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Success
+  /files/exports/{export_id}:
+    get:
+      tags: [files]
+      summary: Download a CSV export
+      parameters:
+        - name: export_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success
