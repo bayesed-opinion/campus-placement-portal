@@ -1,0 +1,36 @@
+x-portal: &portal
+  build: .
+  image: campus-placement-portal
+  env_file: .env
+  environment:
+    REDIS_URL: redis://redis:6379/0
+  volumes:
+    - portal-data:/data
+
+services:
+  redis:
+    image: redis:7-alpine
+
+  web:
+    <<: *portal
+    ports:
+      - "127.0.0.1:5000:5000"
+    depends_on:
+      - redis
+
+  worker:
+    <<: *portal
+    command: celery -A celery_worker worker --loglevel=info --concurrency=2
+    depends_on:
+      - redis
+      - web
+
+  beat:
+    <<: *portal
+    command: celery -A celery_worker beat --loglevel=info --schedule=/data/celerybeat-schedule
+    depends_on:
+      - redis
+      - web
+
+volumes:
+  portal-data:
